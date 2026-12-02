@@ -363,6 +363,17 @@ static int8_t Track_GetError2Mid(uint8_t s)
     return 0;
 }
 
+/* 黑白快速交替检测：触发后只用中间两路 */
+#if FLICKER_ENABLE
+static uint16_t flicker_win_ms    = 0;   /* 统计窗口剩余毫秒 */
+static uint8_t  flicker_changes   = 0;   /* 本窗口内外侧状态跳变次数 */
+static uint8_t  flicker_prev_out  = 0;   /* 上一帧外侧两路状态(S1/S4) */
+static uint8_t  flicker_mid_only  = 0;   /* 1 = 当前屏蔽 S1/S4 */
+static uint16_t flicker_hold_ms   = 0;   /* 触发后的最短屏蔽倒计时 */
+static uint16_t flicker_stable_ms = 0;   /* 连续无跳变时长，用于恢复 */
+static int16_t  flicker_hold_err  = 0;   /* 中间两路都丢线时的方向记忆 */
+#endif
+
 #if FLICKER_ENABLE
 /* 黑白交替检测：只看外侧 S1/S4 的跳变次数。
    窗口内跳变够多 => 判为条纹，锁存为"只用中间两路"；
@@ -467,17 +478,6 @@ static uint8_t  g_black_stop = 0;
 /* 第三次全黑后：20% 左转段运行变量 */
 #if OV_ALIGN_AFTER_BLACK && BLACK_COUNT_ENABLE
 static uint16_t align_run_ms   = 0;   /* 左转段已运行毫秒 */
-#endif
-
-/* 黑白快速交替检测：触发后只用中间两路 */
-#if FLICKER_ENABLE
-static uint16_t flicker_win_ms    = 0;   /* 统计窗口剩余毫秒 */
-static uint8_t  flicker_changes   = 0;   /* 本窗口内外侧状态跳变次数 */
-static uint8_t  flicker_prev_out  = 0;   /* 上一帧外侧两路状态(S1/S4) */
-static uint8_t  flicker_mid_only  = 0;   /* 1 = 当前屏蔽 S1/S4 */
-static uint16_t flicker_hold_ms   = 0;   /* 触发后的最短屏蔽倒计时 */
-static uint16_t flicker_stable_ms = 0;   /* 连续无跳变时长，用于恢复 */
-static int16_t  flicker_hold_err  = 0;   /* 中间两路都丢线时的方向记忆 */
 #endif
 
 /* 本区允许哪些特征：分区与相关特征全关时本函数不参与编译。 */
