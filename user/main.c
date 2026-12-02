@@ -21,7 +21,7 @@
     1) ZONE_ENABLE=0，旧的时间/转角分区表保留备查，但不参与控制；
     2) 第一段：向左大圆环——只用中间两路 S2/S3 循迹，RING_GAIN 加大纠偏；
     3) 全黑计数：第 1、2 次正常循迹；第 2~3 次之间丢线则前冲并带中间两路循迹；
-    4) 第 3 次全黑锁存停车，直到重新上电；
+    4) 第 3 次全黑：极低速摆正到与黑线边缘垂直，之后只用中间两路直行，直到重新上电；
     5) 直角弯/环岛/斑马线检测本阶段关闭，后续再按特征逐段开启。
 ============================================================================*/
 
@@ -224,8 +224,9 @@ static const char *const g_zone_name[ZONE_NUM] =
 
 /*---------------- P1 特殊情况：四路全黑计数冲刺状态机 ----------------*/
 /* 规则：第 1、2 次遇到四路全黑 -> 不做任何额外动作，正常循迹；
-         第 3 次遇到四路全黑 -> 向前冲刺 DASH_TIME_MS，
-         冲刺期间只用中间两路（S2/S3）循迹纠偏。
+         第 2 次与第 3 次之间丢线 -> 向前冲刺并保持中间两路循迹；
+         第 3 次遇到四路全黑 -> 极低速摆正到与黑线边缘垂直，
+         摆正后只用中间两路（S2/S3）循迹直行（见 OV_ALIGN / OV_MID_ONLY）。
 
    为什么要"边沿计数"而不是每帧计数：
    四路全黑会连续保持很多帧（横线比车宽 + 车速慢时可达上百 ms），
@@ -238,7 +239,7 @@ static const char *const g_zone_name[ZONE_NUM] =
 #define BLACK_COUNT_ENABLE          1
 #define BLACK_FULL_CONFIRM          2U          /* 连续几帧全黑 => 确认进入 */
 #define BLACK_RELEASE_FRAMES        2U          /* 连续几帧非全黑 => 确认离开，计一次 */
-#define BLACK_TRIGGER_N             3U          /* 第几次全黑锁存停车 */
+#define BLACK_TRIGGER_N             3U          /* 第几次全黑触发摆正+直行 */
 #define DASH_TIME_MS                1000U       /* 第 3、4 次冲刺时长 */
 #define DASH_DOUBLE_FROM_N          5U          /* 从第几次起冲刺时长翻倍 */
 #define DASH_TIME_LONG              (DASH_TIME_MS * 2U)  /* 第 5 次及以后 = 2000ms */
@@ -268,9 +269,23 @@ static const char *const g_zone_name[ZONE_NUM] =
 #define RING_MAX_MS                 12000U      /* 安全兜底，不是分区计时 */
 #define RING_GAIN                   1.6f        /* 本段纠偏倍率：弯道纠偏再大一点 */
 
-/*---------------- 第三次全黑：终点停车 ----------------*/
-/* 到达 BLACK_TRIGGER_N 次全黑后锁存停车，直到重新上电。 */
-#define OV_STOP_AFTER_BLACK         1
+/*---------------- 第三次全黑：极低速摆正到与黑线垂直，再只用中间两路直行 ----------------*/
+/* 新行为（默认开）：第三次全黑 = 车正压在一条横线上，此时四路全黑看不到朝向。
+   办法是让车【非常缓慢】地前进，观察左右外侧探头 S1/S4 谁先脱离黑线：
+     - 左 S1 还压黑、右 S4 已变白 -> 车头偏左 -> 往右修
+     - 右 S4 还压黑、左 S1 已变白 -> 车头偏右 -> 往左修
+     - 左右同时脱离 -> 车身已与黑线边缘垂直 -> 切到 OV_MID_ONLY
+   摆正后只用中间两路 S2/S3 循迹直行，直到重新上电。 */
+#define OV_ALIGN_AFTER_BLACK        1
+#define OV_STOP_AFTER_BLACK         0   /* 旧的"锁存停车"，已停用，保留备查 */
+
+/* 摆正段参数：速度要足够低、修正要柔，避免摆过头 */
+#define ALIGN_SPEED_PWM             230         /* 摆正基础速度，略高于电机死区 200 */
+#define ALIGN_TURN_PWM              80          /* 摆正差速量：偏哪边就往反方向修 */
+#define ALIGN_MIN_MS                200U        /* 最少摆正时长，防止刚压上就误判完成 */
+#define ALIGN_MAX_MS                2500U       /* 兜底超时，到点强制切中间两路直行 */
+#define ALIGN_DONE_FRAMES           5U          /* 左右外侧同时脱离黑线持续几帧 => 判定垂直 */
+#define MID_ONLY_TURN_PWM           140         /* 中间两路循迹时每档方向的差速量 */
 
 /*---------------- 接管类型 ----------------*/
 #define OV_NONE                     0
@@ -280,6 +295,8 @@ static const char *const g_zone_name[ZONE_NUM] =
 #define OV_DASH                     4
 #define OV_LOST_DASH                5
 #define OV_RING                     6   /* 向左大圆环：中间两路循迹 + 加大纠偏 */
+#define OV_ALIGN                    7   /* 第三次全黑后：极低速摆正到与黑线垂直 */
+#define OV_MID_ONLY                 8   /* 摆正完成：只用中间两路循迹直行 */
 
 /*---------------- 转向方向 ----------------*/
 #define DIR_LEFT                    (-1)
@@ -372,14 +389,21 @@ static uint8_t  bc_free_cnt   = 0;   /* 当前连续非全黑帧数 */
 static uint8_t  bc_in_full    = 0;   /* 1 = 已确认处于全黑事件中 */
 static uint8_t  bc_count      = 0;   /* 已确认的全黑事件次数 */
 static uint8_t  bc_dash_line  = 0;   /* 前冲期间连续可见线的帧数 */
-#if !OV_STOP_AFTER_BLACK
+#if !OV_ALIGN_AFTER_BLACK && !OV_STOP_AFTER_BLACK
 static uint16_t cool_dash_ms  = 0;   /* 仅旧"第三次冲刺"分支备查用 */
 #endif
 #endif
 
-/* 第三次全黑后锁存停车 */
+/* 第三次全黑后锁存停车（旧行为，已停用） */
 #if OV_STOP_AFTER_BLACK
 static uint8_t  g_black_stop = 0;
+#endif
+
+/* 第三次全黑后：极低速摆正段的运行变量 */
+#if OV_ALIGN_AFTER_BLACK && BLACK_COUNT_ENABLE
+static uint16_t align_run_ms   = 0;   /* 摆正段已运行毫秒 */
+static uint8_t  align_done_cnt = 0;   /* 左右外侧同时脱离黑线的连续帧数 */
+static int8_t   align_dir      = 0;   /* 本帧修正方向：负=左修，正=右修，0=直行 */
 #endif
 
 /* 本区允许哪些特征：分区与相关特征全关时本函数不参与编译。 */
@@ -610,7 +634,15 @@ static void Debug_Live(uint8_t sensor, int16_t error, uint8_t ov)
 #if BLACK_COUNT_ENABLE
     OLED_ShowString(4, 9, (char *)"N:");
     OLED_ShowNum(4, 11, bc_count, 2);
-#if OV_STOP_AFTER_BLACK && RING_ENABLE
+#if OV_ALIGN_AFTER_BLACK
+    /* ALn=正在摆正，MId=只用中间两路直行，RnG=左大环，run=普通循迹 */
+    if(ov == OV_ALIGN)          OLED_ShowString(4, 13, (char *)"ALn ");
+    else if(ov == OV_MID_ONLY)  OLED_ShowString(4, 13, (char *)"MId ");
+#if RING_ENABLE
+    else if(ring_active)        OLED_ShowString(4, 13, (char *)"RnG ");
+#endif
+    else                        OLED_ShowString(4, 13, (char *)"run ");
+#elif OV_STOP_AFTER_BLACK && RING_ENABLE
     if(g_black_stop)     OLED_ShowString(4, 13, (char *)"STP ");
     else if(ring_active) OLED_ShowString(4, 13, (char *)"RNG ");
     else                 OLED_ShowString(4, 13, (char *)"RUN ");
@@ -747,6 +779,11 @@ int main(void)
 #endif
 #if OV_STOP_AFTER_BLACK
     g_black_stop = 0;
+#endif
+#if OV_ALIGN_AFTER_BLACK && BLACK_COUNT_ENABLE
+    align_run_ms   = 0;
+    align_done_cnt = 0;
+    align_dir      = 0;
 #endif
 
     /* 旧分区层已由道路特征取代；下面这些变量保留但不再参与分段，
@@ -901,9 +938,24 @@ int main(void)
                     if(bc_count < 250U) bc_count++;
 
                     /* 前 N-1 次：不做额外动作，正常循迹；
-                       第 N 次（第三次）：锁存停车，见 OV_STOP_AFTER_BLACK 分支。 */
-#if OV_STOP_AFTER_BLACK
-                    /* 第三次全黑 = 终点，直接锁存停车，不再冲刺 */
+                       第 N 次（第三次）：进入 OV_ALIGN 极低速摆正段。 */
+#if OV_ALIGN_AFTER_BLACK
+                    /* 第三次全黑 = 横在面前的黑线：交给 OV_ALIGN 低速摆正 */
+                    if(bc_count >= BLACK_TRIGGER_N)
+                    {
+#if RING_ENABLE
+                        ring_active = 0;
+#endif
+                        takeover       = OV_ALIGN;
+                        align_run_ms   = 0;
+                        align_done_cnt = 0;
+                        align_dir      = 0;
+                        Track_ResetErrorHold();
+                        Control_ResetHistory();
+                        /* 不 continue：本帧就落到下面的 OV_ALIGN 分支开始摆正 */
+                    }
+#elif OV_STOP_AFTER_BLACK
+                    /* 旧行为：锁存停车 */
                     if(bc_count >= BLACK_TRIGGER_N)
                     {
                         g_black_stop = 1U;
@@ -1065,8 +1117,8 @@ int main(void)
                 continue;
             }
 
-            /* 全黑第 N 次原本的冲刺已取消：现在第三次全黑直接锁存停车，
-               见上面全黑计数块的 OV_STOP_AFTER_BLACK 分支。 */
+            /* 全黑第 N 次原本的冲刺已取消：现在第三次全黑进入 OV_ALIGN
+               极低速摆正段，见上面全黑计数块的 OV_ALIGN_AFTER_BLACK 分支。 */
 
             /*--------- 第2~3次全黑之间丢线：前冲 + 保持中间两路循迹 ---------*/
 #if BLACK_COUNT_ENABLE
@@ -1077,8 +1129,8 @@ int main(void)
 
                 /* 边冲边纠偏 = "保持循迹功能"：
                    中间两路看到线就修正方向，全白时 dir2=0 纯直行。
-                   若本帧撞到第三次四路全黑，上面的计数块已锁存停车，
-                   本分支不会再执行。 */
+                   若本帧撞到第三次四路全黑，上面的计数块已切换为
+                   OV_ALIGN 摆正段，本分支不会再执行。 */
                 Motor_Set((int16_t)(LOST_DASH_PWM + turn),
                           (int16_t)(LOST_DASH_PWM - turn));
 
@@ -1154,6 +1206,69 @@ int main(void)
             }
 #endif
 
+#if OV_ALIGN_AFTER_BLACK && BLACK_COUNT_ENABLE
+            /*------------------ 第三次全黑后：极低速摆正到与黑线垂直 ------------------
+               车正压在一条横线上、四路全黑，看不到朝向。办法是极慢速前进，
+               只看最外侧两路 S1(左外)/S4(右外) 谁先离开黑线：
+                 S1 仍黑、S4 已白 -> 车头偏左 -> 右修（左轮快）
+                 S4 仍黑、S1 已白 -> 车头偏右 -> 左修（右轮快）
+                 两侧同时白     -> 已与黑线边缘垂直 -> 切 OV_MID_ONLY
+               中间两路全程不看，避免被横线本身的宽度干扰。 */
+            if(takeover == OV_ALIGN)
+            {
+                uint8_t s1 = (uint8_t)((sensor & 0x01U) != 0U);   /* 左外 */
+                uint8_t s4 = (uint8_t)((sensor & 0x08U) != 0U);   /* 右外 */
+                int16_t left;
+                int16_t right;
+
+                align_run_ms += LOOP_MS;
+
+                /* 判定本帧修正方向并锁存（OLED 回显用） */
+                if(s1 && !s4)      align_dir =  1;   /* 左还压/右已白 -> 右修 */
+                else if(s4 && !s1) align_dir = -1;   /* 右还压/左已白 -> 左修 */
+                else               align_dir =  0;   /* 双黑(未到边)或双白(已正) */
+
+                /* 极低速 + 小幅差速：Motor_Set(left,right)，left 大=右转 */
+                left  = (int16_t)(ALIGN_SPEED_PWM + align_dir * ALIGN_TURN_PWM);
+                right = (int16_t)(ALIGN_SPEED_PWM - align_dir * ALIGN_TURN_PWM);
+                Motor_Set(left, right);
+
+                /* 两侧外侧同时脱离黑线 => 认定车身已垂直，累计帧数 */
+                if(!s1 && !s4) align_done_cnt++;
+                else           align_done_cnt = 0;
+
+                /* 摆正完成（或超时兜底）-> 转入只用中间两路的直行 */
+                if((align_run_ms >= ALIGN_MIN_MS &&
+                    align_done_cnt >= ALIGN_DONE_FRAMES) ||
+                   align_run_ms >= ALIGN_MAX_MS)
+                {
+                    takeover       = OV_MID_ONLY;
+                    align_done_cnt = 0;
+                    align_dir      = 0;
+                    Track_ResetErrorHold();
+                    Control_ResetHistory();
+                }
+                Delay_ms(LOOP_MS);
+                continue;
+            }
+
+            /*------------------ 摆正完成：只用中间两路循迹直行 ------------------
+               外侧 S1/S4 彻底不参与；只用 S2/S3 判 -1/0/+1，
+               每档给 MID_ONLY_TURN_PWM 的差速，直行速度用基础速度。 */
+            if(takeover == OV_MID_ONLY)
+            {
+                int8_t  dir2 = Track_GetError2Mid(sensor);
+                int16_t turn = (int16_t)(dir2 * MID_ONLY_TURN_PWM);
+
+                Motor_Set((int16_t)(PID_BaseSpeed + turn),
+                          (int16_t)(PID_BaseSpeed - turn));
+
+                /* 这一状态不再退出，一直跑下去，直到重新上电 */
+                Delay_ms(LOOP_MS);
+                continue;
+            }
+#endif
+
             takeover = OV_NONE;   /* 未知接管类型，复位回基础层 */
         }
 
@@ -1169,7 +1284,7 @@ int main(void)
               判据：已确认过 BLACK_TRIGGER_N-1 次全黑（即已经历第 2 次、
               尚未到第 3 次），此时四路全白。
               后续交由此前设定的规则：
-                - 撞到第三次全黑 -> 由计数块锁存停车
+                - 撞到第三次全黑 -> 由计数块进入 OV_ALIGN 极低速摆正
                 - 重新见线 -> 本分支带纠偏前进，连续见线若干帧后交还循迹
                 - 冲够仍无可见线 -> 退回原有"朝记忆方向找线"逻辑
             =====================================================*/
