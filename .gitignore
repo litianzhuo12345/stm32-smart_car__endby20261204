@@ -1,0 +1,13 @@
+# Keil MDK 编译生成目录
+Objects/
+Listings/
+DebugConfig/
+
+# Keil 用户本地界面配置
+*.uvguix.*
+
+# 临时文件
+*.tmp
+*.log
+Thumbs.db
+.DS_Store
