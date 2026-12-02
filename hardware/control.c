@@ -12,7 +12,9 @@
    会瞬间比 P 项还大，把总输出直接顶到限幅上限，
    表现就是过弯后反向猛甩、连续弯来回画龙。
    这里让 D 只做"阻尼"，方向仍由 P 决定。 */
-#define D_TERM_LIMIT        120.0f
+/* 与 PID_Kd 同比放大 1.3 倍：120 -> 156。
+   否则 Kd 增大后仍会被旧限幅卡住，D 项实际作用没变大。 */
+#define D_TERM_LIMIT        156.0f
 
 /* 积分上限（Ki=0 时不起作用，保留给以后微调） */
 #define INTEGRAL_LIMIT      1000.0f
@@ -48,12 +50,14 @@ void Control_Init(void)
     Motor_Stop();
 }
 
-void Control_Update(int16_t error, uint8_t line_lost)
+void Control_UpdateWithGain(int16_t error, uint8_t line_lost, float gain)
 {
     float output;
     float d_term;
     int16_t left;
     int16_t right;
+
+    if(gain <= 0.0f) gain = 1.0f;
 
     PID_LineError = error;
     PID_LineLost = line_lost;
@@ -72,9 +76,11 @@ void Control_Update(int16_t error, uint8_t line_lost)
     d_term = PID_Kd * (float)(error - last_error);
     d_term = LimitFloat(d_term, -D_TERM_LIMIT, D_TERM_LIMIT);
 
-    output = PID_Kp * (float)error
+    /* gain 只在左大环这类需要"纠偏再大一点"的特征段里 > 1，
+       普通路段仍用 Control_Update（gain=1），行为不变。 */
+    output = (PID_Kp * (float)error
            + PID_Ki * integral
-           + d_term;
+           + d_term) * gain;
 
     output = LimitFloat(output,
                         -(float)PID_MaxCorrection,
@@ -85,5 +91,10 @@ void Control_Update(int16_t error, uint8_t line_lost)
 
     Motor_Set(left, right);
     last_error = error;
+}
+
+void Control_Update(int16_t error, uint8_t line_lost)
+{
+    Control_UpdateWithGain(error, line_lost, 1.0f);
 }
 
